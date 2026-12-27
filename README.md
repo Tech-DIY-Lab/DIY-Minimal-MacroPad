@@ -1,2 +1,1 @@
-# DIY-Minimal-MacroPad
-Diy MacroPad By Arduino Pro Micro
+Acryilc Thicness = 2.42
