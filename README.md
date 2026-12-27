@@ -2,7 +2,7 @@
 
 DIY macro pad built with an Arduino Pro Micro.
 Full build details, parts list and wiring are in the video:
-[YouTube link]
+[[YouTube link]](https://youtu.be/-jPxt2WMV2E?si=-QSo46x9jljNFm7j)
 
 ## Files
 - Files/ : STL, STEP and DXF files for each part
