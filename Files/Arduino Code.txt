@@ -1,0 +1,209 @@
+/*
+  Stream Deck v2 - Arduino Pro Micro (ATmega32U4) - single RGB LED
+  - 9 mechanical keys in a 3x3 matrix (diode: striped end toward the COLUMN wire)
+  - Rotary encoder with push button
+  - 1x WS2812 LED
+  Library needed: Adafruit NeoPixel
+  Board: Arduino Leonardo
+
+  Wiring (same as before):
+    Rows    -> 4, 5, 6
+    Columns -> 7, 8, 9
+    Encoder A -> 2, B -> 3, SW -> 10, common -> GND
+    WS2812 DIN -> 16 (through 330 ohm), VCC -> VCC, GND -> GND
+
+  Behavior:
+    - LED is white by default
+    - Press a key: LED changes to that key's color for 1 second
+    - Rotate the encoder (either direction): LED blinks red once per click
+*/
+
+#include <Keyboard.h>
+#include <Adafruit_NeoPixel.h>
+
+// ---------- Pins ----------
+const byte rowPins[3] = {4, 5, 6};
+const byte colPins[3] = {7, 8, 9};
+#define ENC_A   2
+#define ENC_B   3
+#define ENC_SW  10
+#define LED_PIN 16
+
+// ---------- LED ----------
+#define NUM_LEDS   1
+#define BRIGHTNESS 80            // 0-255
+#define FLASH_MS   1000          // key color duration (1 second)
+#define BLINK_ON_MS  70          // red blink: on time
+#define BLINK_OFF_MS 70          // red blink: gap between blinks
+#define MAX_PENDING  20          // max queued blinks (fast spinning)
+
+Adafruit_NeoPixel strip(NUM_LEDS, LED_PIN, NEO_GRB + NEO_KHZ800);
+
+const uint32_t WHITE = Adafruit_NeoPixel::Color(255, 255, 255);
+const uint32_t RED   = Adafruit_NeoPixel::Color(255, 0, 0);
+
+const uint32_t keyColors[9] = {
+  Adafruit_NeoPixel::Color(255, 0, 0),     // 1 red
+  Adafruit_NeoPixel::Color(0, 0, 255),     // 2 blue
+  Adafruit_NeoPixel::Color(0, 255, 0),     // 3 green
+  Adafruit_NeoPixel::Color(255, 255, 0),   // 4 yellow
+  Adafruit_NeoPixel::Color(160, 0, 255),   // 5 purple
+  Adafruit_NeoPixel::Color(0, 255, 255),   // 6 cyan
+  Adafruit_NeoPixel::Color(255, 90, 0),    // 7 orange
+  Adafruit_NeoPixel::Color(255, 0, 130),   // 8 pink
+  Adafruit_NeoPixel::Color(130, 255, 0)    // 9 lime
+};
+
+// ---------- Shortcuts sent to the PC (change as you like) ----------
+// On Mac replace KEY_LEFT_CTRL with KEY_LEFT_GUI (Cmd)
+void shortcut(uint8_t mod, uint8_t key) {
+  Keyboard.press(mod);
+  Keyboard.press(key);
+  delay(10);
+  Keyboard.releaseAll();
+}
+
+void shortcut3(uint8_t mod1, uint8_t mod2, uint8_t key) {
+  Keyboard.press(mod1);
+  Keyboard.press(mod2);
+  Keyboard.press(key);
+  delay(10);
+  Keyboard.releaseAll();
+}
+
+void doAction(byte k) {
+  switch (k) {
+    case 0: shortcut(KEY_LEFT_CTRL, 'a'); break;    // Select all
+    case 1: shortcut(KEY_LEFT_CTRL, 'c'); break;    // Copy
+    case 2: shortcut(KEY_LEFT_CTRL, 'v'); break;    // Paste
+    case 3: shortcut(KEY_LEFT_CTRL, 'z'); break;    // Undo
+    case 4: shortcut(KEY_LEFT_CTRL, 'y'); break;    // Redo
+    case 5: shortcut(KEY_LEFT_CTRL, 's'); break;    // Save
+    case 6: Keyboard.write(KEY_F13); break;         // Any single key
+    case 7: shortcut(KEY_LEFT_ALT, KEY_TAB); break; // Switch window
+    case 8: shortcut(KEY_LEFT_GUI, 'd'); break;     // Show desktop
+  }
+}
+
+void encoderRotate(int8_t dir) {
+  if (dir > 0) Keyboard.write(KEY_RIGHT_ARROW);     // Clockwise: Right arrow
+  else         Keyboard.write(KEY_LEFT_ARROW);      // Counter-clockwise: Left arrow
+}
+
+void encoderPress() {
+  Keyboard.write(KEY_F24);                          // Encoder button
+}
+
+// ---------- State ----------
+bool keyDown[9];
+unsigned long lastChange[9];
+const unsigned long DEBOUNCE_MS = 15;
+
+bool keyFlashing = false;        // a key color is being shown
+unsigned long flashStart = 0;
+
+byte blinkPending = 0;           // red blinks waiting to be shown
+bool blinkOn = false;
+unsigned long blinkT = 0;
+
+void setAll(uint32_t c) {
+  for (byte i = 0; i < NUM_LEDS; i++) strip.setPixelColor(i, c);
+  strip.show();
+}
+
+void startKeyFlash(uint32_t color, unsigned long now) {
+  keyFlashing = true;
+  flashStart = now;
+  blinkPending = 0;              // cancel any red blinks
+  blinkOn = false;
+  setAll(color);
+}
+
+// ---------- Encoder ----------
+int8_t readEncoderStep() {
+  static uint8_t state = 0;
+  static int8_t acc = 0;
+  static const int8_t table[16] = {0,-1,1,0, 1,0,0,-1, -1,0,0,1, 0,1,-1,0};
+  state = ((state << 2) | (digitalRead(ENC_A) << 1) | digitalRead(ENC_B)) & 0x0F;
+  acc += table[state];
+  if (acc >= 4)  { acc = 0; return  1; }   // one click clockwise
+  if (acc <= -4) { acc = 0; return -1; }   // one click counter-clockwise
+  return 0;
+}
+
+void setup() {
+  for (byte c = 0; c < 3; c++) { pinMode(colPins[c], OUTPUT); digitalWrite(colPins[c], HIGH); }
+  for (byte r = 0; r < 3; r++) pinMode(rowPins[r], INPUT_PULLUP);
+  pinMode(ENC_A, INPUT_PULLUP);
+  pinMode(ENC_B, INPUT_PULLUP);
+  pinMode(ENC_SW, INPUT_PULLUP);
+
+  Keyboard.begin();
+  strip.begin();
+  strip.setBrightness(BRIGHTNESS);
+  setAll(WHITE);
+}
+
+void loop() {
+  unsigned long now = millis();
+
+  // ---- scan the key matrix ----
+  for (byte c = 0; c < 3; c++) {
+    digitalWrite(colPins[c], LOW);
+    delayMicroseconds(30);
+    for (byte r = 0; r < 3; r++) {
+      byte k = r * 3 + c;
+      bool pressed = (digitalRead(rowPins[r]) == LOW);
+      if (pressed != keyDown[k] && now - lastChange[k] > DEBOUNCE_MS) {
+        keyDown[k] = pressed;
+        lastChange[k] = now;
+        if (pressed) {
+          doAction(k);
+          startKeyFlash(keyColors[k], now);
+        }
+      }
+    }
+    digitalWrite(colPins[c], HIGH);
+  }
+
+  // ---- encoder rotation: one red blink per click, both directions ----
+  int8_t step = readEncoderStep();
+  if (step != 0) {
+    encoderRotate(step);
+    if (blinkPending < MAX_PENDING) blinkPending++;
+  }
+
+  // ---- encoder button ----
+  static bool swLast = HIGH;
+  bool sw = digitalRead(ENC_SW);
+  if (sw != swLast) {
+    swLast = sw;
+    if (sw == LOW) {
+      encoderPress();
+      startKeyFlash(RED, now);
+    }
+    delay(10);
+  }
+
+  // ---- key color back to white after 1 second ----
+  if (keyFlashing && now - flashStart >= FLASH_MS) {
+    keyFlashing = false;
+    setAll(WHITE);
+  }
+
+  // ---- red blink handler (only when no key color is showing) ----
+  if (!keyFlashing) {
+    if (blinkOn) {
+      if (now - blinkT >= BLINK_ON_MS) {
+        blinkOn = false;
+        blinkT = now;
+        setAll(WHITE);
+      }
+    } else if (blinkPending > 0 && now - blinkT >= BLINK_OFF_MS) {
+      blinkPending--;
+      blinkOn = true;
+      blinkT = now;
+      setAll(RED);
+    }
+  }
+}
